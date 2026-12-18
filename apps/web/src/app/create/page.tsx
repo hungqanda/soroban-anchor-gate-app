@@ -2,12 +2,13 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { getAddress, getNetworkDetails, isConnected, requestAccess, signTransaction } from "@stellar/freighter-api";
-import { Address, Contract, rpc, scValToNative } from "@stellar/stellar-sdk";
+import { Address, Contract, StrKey, rpc, scValToNative } from "@stellar/stellar-sdk";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 import { EscrowWizard } from "@/components/wizard/EscrowWizard";
 import { DesktopNav, MobileNav } from "@/components/MobileNav";
 import { SorobanAnchorLogo } from "@/components/Logo";
+import { useTokenBalance } from "@/hooks/useTokenBalance";
 import { getAppConfig } from "@/lib/config";
 import { hashRoutingInfo } from "@/lib/crypto";
 import {
@@ -26,23 +27,43 @@ const TOKENS = [
   { label: "Native SAC (XLM)", address: config.nativeSacTokenAddress },
   { label: "USDC SAC", address: "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT" },
 ];
+const INCLUSION_FEE_STROOPS = 100_000n;
 
 export default function CreateEscrowPage() {
   const [wallet, setWallet] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const balanceState = useTokenBalance({
+    account: wallet || null,
+    requiredXlmFeeStroops: INCLUSION_FEE_STROOPS,
+  });
 
   useEffect(() => {
     isConnected()
-      .then((c) => (c ? getAddress() : null))
+      .then((c) => (c?.isConnected ? getAddress() : null))
       .then((a) => a?.address && setWallet(a.address))
       .catch(() => undefined);
   }, []);
 
   const connect = async () => {
     try {
-      await requestAccess();
-      setWallet((await getAddress()).address);
+      const conn = await isConnected();
+      if (!conn?.isConnected) {
+        setMessage("Freighter wallet extension not found. Please install Freighter from freighter.app.");
+        return;
+      }
+      const access = await requestAccess();
+      if (access?.error) {
+        setMessage(`Wallet connection failed: ${access.error.message || String(access.error)}`);
+        return;
+      }
+      const addr = access?.address ? { address: access.address } : await getAddress();
+      if (!addr?.address) {
+        setMessage("Wallet connection failed: no address returned from Freighter.");
+        return;
+      }
+      setWallet(addr.address);
+      setMessage(null);
     } catch (e) {
       setMessage(`Wallet connection failed: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -50,6 +71,7 @@ export default function CreateEscrowPage() {
 
   const fetchBalance = useCallback(
     async (token: string) => {
+      if (!wallet || !StrKey.isValidContract(token)) return null;
       const server = new rpc.Server(config.rpcUrl);
       const op = new Contract(token).call("balance", new Address(wallet).toScVal());
       const tx = await buildInitialTransaction(server, wallet, op, config.networkPassphrase);
@@ -61,6 +83,9 @@ export default function CreateEscrowPage() {
   );
 
   const prepare = async (s: WizardState) => {
+    if (!wallet) {
+      throw new Error("Connect Freighter wallet before preparing an escrow transaction.");
+    }
     const validated = validateEscrowForm({
       payer: wallet,
       beneficiary: s.beneficiary,
@@ -87,6 +112,14 @@ export default function CreateEscrowPage() {
   };
 
   const submit = async (s: WizardState) => {
+    if (!wallet) {
+      setMessage("Escrow creation failed: Freighter wallet is not connected.");
+      return;
+    }
+    if (!balanceState.canSubmit) {
+      setMessage(balanceState.alert || "Escrow creation failed: unable to verify sufficient wallet balance.");
+      return;
+    }
     setBusy(true);
     try {
       verifyWalletNetwork(await getNetworkDetails(), config.networkPassphrase);
@@ -94,11 +127,16 @@ export default function CreateEscrowPage() {
       const { server, preparedTx } = await prepare(s);
       setMessage("Awaiting signature in Freighter…");
       const signed = await signTransaction(preparedTx.toXDR(), { networkPassphrase: config.networkPassphrase });
+      if (signed && typeof signed === "object" && "error" in signed && signed.error) {
+        const errObj = signed.error as { message?: string };
+        throw new Error(errObj.message || String(signed.error));
+      }
       const xdrStr = typeof signed === "string" ? signed : (signed as { signedTxXdr?: string }).signedTxXdr;
       if (!xdrStr) throw new Error("Freighter did not return a signed transaction");
       setMessage("Submitting…");
       const hash = await submitSignedTransaction(server, xdrStr, config.networkPassphrase);
       const conf = await pollTransactionConfirmation(server, hash);
+      balanceState.refresh();
       setMessage(`Escrow confirmed in ledger ${conf.ledger}. Tx ${hash.slice(0, 10)}…`);
     } catch (e) {
       setMessage(`Escrow creation failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -138,6 +176,8 @@ export default function CreateEscrowPage() {
               onSubmit={submit}
               busy={busy}
               statusMessage={message}
+              balanceAlert={balanceState.alert}
+              balanceOk={!wallet || balanceState.canSubmit}
             />
           </CardContent>
         </Card>
